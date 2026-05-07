@@ -43,7 +43,7 @@ impl RecordCounter {
     pub fn inc(&mut self) {
         self.0 += 1;
 
-        if self.0 % 1_000_000 == 0 {
+        if self.0.is_multiple_of(1_000_000) {
             info!(
                 "  [*] Processed {} records.",
                 self.0.to_formatted_string(&Locale::en),
