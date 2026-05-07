@@ -470,7 +470,7 @@ impl SequenceProvider for ReferenceGenomeSequenceProvider {
                         if let Ok(end_pos) = Position::try_from(frag_end) {
                             if let Some(chr) = self.sequences.get(seq) {
                                 if let Some(sequence) = chr.get(start_pos..end_pos) {
-                                    let frag_bytes = sequence.as_ref();
+                                    let frag_bytes = sequence;
 
                                     // Apply variants to produce a (possibly
                                     // length-modified) fragment.
@@ -572,17 +572,17 @@ impl SequenceProvider for ReferenceGenomeSequenceProvider {
 
         let read_name_one = format!(
             "{}:{}:{}:{}/1",
-            &read_prefix,
+            read_prefix,
             selected_sequence.clone().unwrap(),
             forward_start_position.unwrap(),
-            &read_number
+            read_number
         );
         let read_name_two = format!(
             "{}:{}:{}:{}/2",
-            &read_prefix,
+            read_prefix,
             selected_sequence.unwrap(),
             forward_start_position.unwrap(),
-            &read_number
+            read_number
         );
 
         let fwd_vec = simulate_errors(&forward_sequence.unwrap(), self.error_frequency, &mut rng);

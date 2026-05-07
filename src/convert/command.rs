@@ -69,7 +69,7 @@ pub fn convert(args: ConvertArgs) -> anyhow::Result<()> {
         .with_context(|| {
             format!(
                 "failed to detect from input filetype: {}",
-                &args.from.display()
+                args.from.display()
             )
         })?;
 
