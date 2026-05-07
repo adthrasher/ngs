@@ -3,7 +3,6 @@
 use std::path::PathBuf;
 
 use anyhow::bail;
-use clap::command;
 use clap::Args;
 use clap::Subcommand;
 use itertools::Itertools;

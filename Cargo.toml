@@ -17,7 +17,7 @@ flate2 = "1.0.23"
 futures = "0.3.21"
 git-testament = "0.2.1"
 indexmap = "1.9.1"
-indicatif = "0.16.2"
+indicatif = "0.18"
 itertools = "0.10.5"
 noodles = { version = "0.34.0", features = [
     "async",

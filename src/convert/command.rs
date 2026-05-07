@@ -4,7 +4,6 @@ use std::path::PathBuf;
 
 use anyhow::bail;
 use anyhow::Context;
-use clap::arg;
 use clap::Args;
 use tracing::debug;
 

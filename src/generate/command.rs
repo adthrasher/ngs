@@ -1,6 +1,7 @@
 //! Functionality related to the `ngs generate` subcommand itself.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::Context;
 use clap::ArgGroup;
@@ -12,6 +13,8 @@ use tracing::info;
 
 use crate::generate::providers::reference_provider::ReferenceGenomeSequenceProvider;
 use crate::generate::providers::SequenceProvider;
+use crate::generate::variants;
+use crate::generate::vcf_writer;
 use crate::utils::formats;
 
 /// Utility method to parse the error rate passed in on the command line and
@@ -24,6 +27,17 @@ pub fn error_rate_in_range(error_rate_raw: &str) -> Result<f32, String> {
     match (0.0..=1.0).contains(&error_rate) {
         true => Ok(error_rate),
         false => Err(String::from("Error rate must be between 0.0 and 1.0")),
+    }
+}
+
+/// Validates that a rate value is in the range [0.0, 1.0].
+pub fn rate_in_range(raw: &str) -> Result<f64, String> {
+    let rate: f64 = raw
+        .parse()
+        .map_err(|_| format!("{} isn't a float", raw))?;
+    match (0.0..=1.0).contains(&rate) {
+        true => Ok(rate),
+        false => Err(String::from("Rate must be between 0.0 and 1.0")),
     }
 }
 
@@ -53,6 +67,29 @@ pub struct GenerateArgs {
     /// Dynamically calculate the number of reads needed for a particular mean coverage.
     #[arg(short, long, value_name = "USIZE", conflicts_with = "num_records")]
     coverage: Option<usize>,
+
+    /// Rate of SNV simulation per reference base (e.g. 0.001 = 1 SNV per 1000 bases).
+    /// Must be in [0.0, 1.0]. Defaults to 0.0 (no SNVs).
+    #[arg(long, value_name = "F64", default_value = "0.0")]
+    #[arg(value_parser = rate_in_range)]
+    snv_rate: f64,
+
+    /// Rate of Indel simulation per reference base (e.g. 0.0001 = 1 Indel per 10000 bases).
+    /// Must be in [0.0, 1.0]. Defaults to 0.0 (no Indels).
+    #[arg(long, value_name = "F64", default_value = "0.0")]
+    #[arg(value_parser = rate_in_range)]
+    indel_rate: f64,
+
+    /// Geometric distribution parameter controlling simulated indel size.
+    /// Smaller values produce larger indels on average (p=0.5 gives median size 1 bp).
+    /// Must be in (0.0, 1.0]. Defaults to 0.5.
+    #[arg(long, value_name = "F64", default_value = "0.5")]
+    #[arg(value_parser = rate_in_range)]
+    indel_size_p: f64,
+
+    /// Optional path to write a VCF file recording all simulated variants.
+    #[arg(long, value_name = "PATH")]
+    output_vcf: Option<PathBuf>,
 }
 
 /// Main function for the `ngs generate` subcommand.
@@ -63,7 +100,64 @@ pub fn generate(args: GenerateArgs) -> anyhow::Result<()> {
         .iter()
         .map(|provider_as_string| provider_as_string.parse::<ReferenceGenomeSequenceProvider>())
         .collect();
-    let reference_providers = result.with_context(|| "parsing reference providers")?;
+    let mut reference_providers = result.with_context(|| "parsing reference providers")?;
+
+    // (1) Generate and attach variants if any rates are non-zero.
+    if args.snv_rate > 0.0 || args.indel_rate > 0.0 {
+        info!(
+            "Generating variants (snv_rate={}, indel_rate={}, indel_size_p={})...",
+            args.snv_rate, args.indel_rate, args.indel_size_p
+        );
+
+        let mut rng = ThreadRng::default();
+
+        // Collect all variants across all providers.
+        let mut all_variants = Vec::new();
+        // Collect sequence metadata for VCF contig lines (use first provider's
+        // sequences if multiple providers share the same reference, or emit per
+        // provider).
+        let mut all_sequence_names: Vec<String> = Vec::new();
+        let mut all_sequence_lengths: Vec<usize> = Vec::new();
+
+        for provider in &reference_providers {
+            let provider_variants = variants::generate_variants(
+                &provider.sequences,
+                &provider.sequence_names,
+                args.snv_rate,
+                args.indel_rate,
+                args.indel_size_p,
+                &mut rng,
+            );
+            info!(
+                "Generated {} variants for {}",
+                provider_variants.len(),
+                provider.filename
+            );
+            all_variants.extend(provider_variants);
+            all_sequence_names.extend(provider.sequence_names.clone());
+            all_sequence_lengths.extend(provider.sequence_lengths.clone());
+        }
+
+        // Write VCF if requested.
+        if let Some(vcf_path) = &args.output_vcf {
+            info!("Writing VCF to {}...", vcf_path.display());
+            vcf_writer::write_vcf(
+                vcf_path,
+                &all_variants,
+                &all_sequence_names,
+                &all_sequence_lengths,
+            )
+            .with_context(|| format!("writing VCF to {}", vcf_path.display()))?;
+        }
+
+        // Build shared index and attach to each provider.
+        let shared_variants = Arc::new(all_variants);
+        let shared_index = Arc::new(variants::build_variant_index(&shared_variants));
+
+        for provider in &mut reference_providers {
+            provider.set_variants(Arc::clone(&shared_variants), Arc::clone(&shared_index));
+        }
+    }
 
     let reads_one_file = args.read_ones_file;
     let reads_two_file = args.read_twos_file;
@@ -90,6 +184,7 @@ pub fn generate(args: GenerateArgs) -> anyhow::Result<()> {
     pb.set_style(
         ProgressStyle::default_bar()
             .template("{prefix:.cyan.bold} {spinner:.green} [{elapsed_precise}] [{bar}] {pos}/{len} ({per_sec}, {eta})")
+            .unwrap()
             .progress_chars("=> "),
     );
     pb.set_prefix("Generating");
@@ -123,6 +218,7 @@ pub fn generate(args: GenerateArgs) -> anyhow::Result<()> {
     pb.set_style(
         ProgressStyle::default_bar()
             .template("{prefix:.green.bold} {msg:.white.bold} [{elapsed_precise}] [{bar}] {pos}/{len} ({per_sec}, {eta})")
+            .unwrap()
             .progress_chars("=> "),
     );
     pb.set_prefix("✓");

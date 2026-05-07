@@ -8,6 +8,7 @@ use std::fmt::Display;
 use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use anyhow::bail;
 use fasta::record::Sequence;
@@ -16,6 +17,7 @@ use noodles::fasta;
 use noodles::fastq;
 use rand::rngs::ThreadRng;
 use rand::Rng;
+use rand_distr::Bernoulli;
 use rand_distr::Distribution;
 use rand_distr::Normal;
 use rand_distr::WeightedIndex;
@@ -24,6 +26,9 @@ use crate::generate::utils;
 use crate::generate::utils::NormalDistributionParams;
 use crate::generate::utils::PairedRead;
 use crate::generate::utils::SeqLen;
+use crate::generate::variants::Variant;
+use crate::generate::variants::VariantType;
+use crate::generate::variants::variants_in_range;
 use crate::utils::formats;
 
 use super::simulate_errors;
@@ -71,6 +76,13 @@ pub struct ReferenceGenomeSequenceProvider {
     /// conjunction with the weights of other reference genome providers to
     /// facilitate random sampling.
     pub weight: usize,
+
+    /// Shared list of simulated variants for this provider. `None` means no
+    /// variant simulation is active.
+    pub variants: Option<Arc<Vec<Variant>>>,
+
+    /// Per-chromosome index into `variants` for efficient range lookup.
+    pub variant_index: Option<Arc<HashMap<String, Vec<usize>>>>,
 }
 
 impl ReferenceGenomeSequenceProvider {
@@ -141,6 +153,8 @@ impl ReferenceGenomeSequenceProvider {
             read_length,
             total_size,
             weight,
+            variants: None,
+            variant_index: None,
         })
     }
 
@@ -170,6 +184,121 @@ impl ReferenceGenomeSequenceProvider {
     /// * `coverage` — The desired mean coverage for this generated file.
     pub fn reads_needed_for_coverage(&self, coverage: usize) -> usize {
         coverage * (self.total_size / self.read_length)
+    }
+
+    /// Attach a shared variant list and its index to this provider. After
+    /// calling this, `generate_read_pair` will stochastically apply variants
+    /// to every generated read.
+    ///
+    /// # Arguments
+    ///
+    /// * `variants` — Shared, sorted list of variants.
+    /// * `index` — Per-chromosome sorted index built from `variants`.
+    pub fn set_variants(
+        &mut self,
+        variants: Arc<Vec<Variant>>,
+        index: Arc<HashMap<String, Vec<usize>>>,
+    ) {
+        self.variants = Some(variants);
+        self.variant_index = Some(index);
+    }
+
+    /// Apply variants that overlap the fragment `[frag_start, frag_start +
+    /// frag_bytes.len())` on `chrom` to `frag_bytes`, returning the modified
+    /// byte sequence. Each variant is applied stochastically according to its
+    /// allele frequency.
+    ///
+    /// The returned sequence may be shorter (net deletion) or longer (net
+    /// insertion) than `frag_bytes`. The caller is responsible for top-up /
+    /// trimming to restore `read_length`.
+    ///
+    /// # Arguments
+    ///
+    /// * `chrom` — Chromosome name.
+    /// * `frag_start` — 0-based start of the fragment on the reference.
+    /// * `frag_bytes` — Reference bases for the fragment.
+    /// * `rng` — Random number generator.
+    fn apply_variants_to_fragment(
+        &self,
+        chrom: &str,
+        frag_start: usize,
+        frag_bytes: &[u8],
+        rng: &mut ThreadRng,
+    ) -> Vec<u8> {
+        let variants = match &self.variants {
+            Some(v) => v,
+            None => return frag_bytes.to_vec(),
+        };
+        let index = match &self.variant_index {
+            Some(i) => i,
+            None => return frag_bytes.to_vec(),
+        };
+
+        let frag_end = frag_start + frag_bytes.len();
+        let overlapping = variants_in_range(variants, index, chrom, frag_start, frag_end);
+
+        if overlapping.is_empty() {
+            return frag_bytes.to_vec();
+        }
+
+        let mut output: Vec<u8> = Vec::with_capacity(frag_bytes.len());
+        // Cursor into `frag_bytes` (relative to `frag_start`).
+        let mut ref_cursor: usize = 0;
+
+        for variant in overlapping {
+            let var_offset = variant.pos.saturating_sub(frag_start);
+
+            // Safety: variant index guarantees pos >= frag_start.
+            if var_offset >= frag_bytes.len() {
+                break;
+            }
+
+            // Copy reference bases up to this variant's position.
+            if var_offset > ref_cursor {
+                output.extend_from_slice(&frag_bytes[ref_cursor..var_offset]);
+                ref_cursor = var_offset;
+            }
+
+            // Stochastic application based on allele frequency.
+            let apply = Bernoulli::new(variant.allele_freq)
+                .map(|d| d.sample(rng))
+                .unwrap_or(false);
+
+            if apply {
+                match variant.variant_type {
+                    VariantType::Snv => {
+                        // Replace one reference base with the ALT.
+                        output.extend_from_slice(&variant.alt_allele);
+                        ref_cursor += variant.ref_allele.len();
+                    }
+                    VariantType::Insertion => {
+                        // Emit the full ALT (anchor base + inserted sequence),
+                        // consume only the anchor base from the reference.
+                        output.extend_from_slice(&variant.alt_allele);
+                        ref_cursor += variant.ref_allele.len();
+                    }
+                    VariantType::Deletion => {
+                        // Emit only the ALT anchor base, skip over the deleted
+                        // reference bases.
+                        output.extend_from_slice(&variant.alt_allele);
+                        let del_len = variant.ref_allele.len().min(frag_bytes.len() - ref_cursor);
+                        ref_cursor += del_len;
+                    }
+                }
+            } else {
+                // REF allele — emit reference bytes as-is.
+                let ref_len = variant.ref_allele.len().min(frag_bytes.len() - ref_cursor);
+                output.extend_from_slice(&frag_bytes[ref_cursor..ref_cursor + ref_len]);
+                ref_cursor += ref_len;
+            }
+        }
+
+        // Copy any remaining reference bases after the last variant.
+        if ref_cursor < frag_bytes.len() {
+            output.extend_from_slice(&frag_bytes[ref_cursor..]);
+        }
+
+        output
     }
 }
 
@@ -284,6 +413,13 @@ impl FromStr for ReferenceGenomeSequenceProvider {
 impl SequenceProvider for ReferenceGenomeSequenceProvider {
     /// Generates a random read pair from a given reference genome.
     ///
+    /// When variants have been set via [`set_variants`], each variant
+    /// overlapping the fragment is applied stochastically according to its
+    /// allele frequency.  Insertions that push a read past `read_length` are
+    /// trimmed; deletions that shorten a read are topped up by fetching
+    /// additional reference bases from the 3′ end of the original fragment
+    /// window.
+    ///
     /// # Arguments
     ///
     /// * `read_prefix` — The prefixed name to assign to the read (reads are automatically
@@ -330,15 +466,110 @@ impl SequenceProvider for ReferenceGenomeSequenceProvider {
             if let Ok(start_pos) = Position::try_from(start) {
                 if let Ok(end_as_isize) = i64::try_from(start + (self.read_length * 2)) {
                     if let Ok(end) = u64::try_from(end_as_isize + inner_distance_offset) {
-                        if let Ok(end_pos) = Position::try_from(end as usize) {
+                        let frag_end = end as usize;
+                        if let Ok(end_pos) = Position::try_from(frag_end) {
                             if let Some(chr) = self.sequences.get(seq) {
                                 if let Some(sequence) = chr.get(start_pos..end_pos) {
-                                    let sequence_as_vec = sequence.to_vec();
-                                    reverse_sequence = utils::reverse_compliment(&sequence_as_vec);
-                                    forward_sequence = Some(sequence_as_vec);
+                                    let frag_bytes = sequence.as_ref();
 
-                                    selected_sequence = Some(seq.clone());
-                                    forward_start_position = Some(start_pos);
+                                    // Apply variants to produce a (possibly
+                                    // length-modified) fragment.
+                                    let modified_frag = self.apply_variants_to_fragment(
+                                        seq,
+                                        start,
+                                        frag_bytes,
+                                        &mut rng,
+                                    );
+
+                                    // ---- Forward read ----
+                                    let fwd_seq = if modified_frag.len() >= self.read_length {
+                                        // Trim to read_length (handles net insertions).
+                                        modified_frag[..self.read_length].to_vec()
+                                    } else {
+                                        // Net deletion — top up from the 3′ end of the
+                                        // original fragment window.
+                                        let deficit = self.read_length - modified_frag.len();
+                                        let topup_start = frag_end;
+                                        let topup_end = topup_start + deficit;
+                                        if topup_end > len {
+                                            // Not enough reference bases — retry.
+                                            continue;
+                                        }
+                                        if let Ok(tu_start_pos) = Position::try_from(topup_start) {
+                                            if let Ok(tu_end_pos) = Position::try_from(topup_end) {
+                                                if let Some(topup_seq) =
+                                                    chr.get(tu_start_pos..tu_end_pos)
+                                                {
+                                                    let mut fwd = modified_frag.clone();
+                                                    fwd.extend_from_slice(topup_seq.as_ref());
+                                                    fwd
+                                                } else {
+                                                    continue;
+                                                }
+                                            } else {
+                                                continue;
+                                            }
+                                        } else {
+                                            continue;
+                                        }
+                                    };
+
+                                    // ---- Reverse read ----
+                                    // The reverse read is taken from the tail of
+                                    // the modified fragment (last read_length bases).
+                                    // If the fragment is short (net deletion), we
+                                    // also top up from the 3′ end.
+                                    let rev_candidate: Vec<u8> =
+                                        if modified_frag.len() >= self.read_length {
+                                            let tail_start =
+                                                modified_frag.len() - self.read_length;
+                                            modified_frag[tail_start..].to_vec()
+                                        } else {
+                                            // Fragment shorter than read_length — top up
+                                            // as we did for forward.
+                                            let deficit = self.read_length - modified_frag.len();
+                                            let topup_start = frag_end;
+                                            let topup_end = topup_start + deficit;
+                                            if topup_end > len {
+                                                continue;
+                                            }
+                                            if let Ok(tu_start_pos) =
+                                                Position::try_from(topup_start)
+                                            {
+                                                if let Ok(tu_end_pos) =
+                                                    Position::try_from(topup_end)
+                                                {
+                                                    if let Some(topup_seq) =
+                                                        chr.get(tu_start_pos..tu_end_pos)
+                                                    {
+                                                        let mut rev = modified_frag.clone();
+                                                        rev.extend_from_slice(topup_seq.as_ref());
+                                                        // Take the last read_length bases.
+                                                        let tail_start = rev
+                                                            .len()
+                                                            .saturating_sub(self.read_length);
+                                                        rev[tail_start..].to_vec()
+                                                    } else {
+                                                        continue;
+                                                    }
+                                                } else {
+                                                    continue;
+                                                }
+                                            } else {
+                                                continue;
+                                            }
+                                        };
+
+                                    // Reverse-complement the rev candidate.
+                                    match utils::reverse_compliment(&rev_candidate) {
+                                        Some(rc) => {
+                                            forward_sequence = Some(fwd_seq);
+                                            reverse_sequence = Some(rc);
+                                            selected_sequence = Some(seq.clone());
+                                            forward_start_position = Some(start_pos);
+                                        }
+                                        None => continue,
+                                    }
                                 }
                             }
                         }
@@ -362,29 +593,8 @@ impl SequenceProvider for ReferenceGenomeSequenceProvider {
             &read_number
         );
 
-        let mut fwd_vec = forward_sequence.unwrap();
-        let fwd = fwd_vec.get(0..self.read_length).unwrap_or_else(|| {
-            panic!(
-                "Forward read fragment is too short for the specified read \
-             length. This usually means you need to increase the specified \
-             inner distance or reduce the standard deviation for genome {} \
-             such that fragments this short cannot be generated.",
-                self.filename
-            )
-        });
-        let mut rev_vec = reverse_sequence.unwrap();
-        let rev = rev_vec.get(0..self.read_length).unwrap_or_else(|| {
-            panic!(
-                "Reverse read fragment is too short for the specified read \
-             length. This usually means you need to increase the specified \
-             inner distance or reduce the standard deviation for genome {} \
-             such that fragments this short cannot be generated.",
-                self.filename
-            )
-        });
-
-        fwd_vec = simulate_errors(fwd, self.error_frequency, &mut rng);
-        rev_vec = simulate_errors(rev, self.error_frequency, &mut rng);
+        let fwd_vec = simulate_errors(&forward_sequence.unwrap(), self.error_frequency, &mut rng);
+        let rev_vec = simulate_errors(&reverse_sequence.unwrap(), self.error_frequency, &mut rng);
 
         PairedRead(
             fastq::Record::new(read_name_one, fwd_vec, "J".repeat(self.read_length)),
