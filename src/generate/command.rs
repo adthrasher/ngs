@@ -32,9 +32,7 @@ pub fn error_rate_in_range(error_rate_raw: &str) -> Result<f32, String> {
 
 /// Validates that a rate value is in the range [0.0, 1.0].
 pub fn rate_in_range(raw: &str) -> Result<f64, String> {
-    let rate: f64 = raw
-        .parse()
-        .map_err(|_| format!("{} isn't a float", raw))?;
+    let rate: f64 = raw.parse().map_err(|_| format!("{} isn't a float", raw))?;
     match (0.0..=1.0).contains(&rate) {
         true => Ok(rate),
         false => Err(String::from("Rate must be between 0.0 and 1.0")),

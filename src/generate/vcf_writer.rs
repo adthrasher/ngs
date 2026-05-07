@@ -56,10 +56,7 @@ pub fn write_vcf(
         "##INFO=<ID=VARTYPE,Number=1,Type=String,Description=\"Variant type (SNV, INS, DEL)\">"
     )?;
 
-    writeln!(
-        writer,
-        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO"
-    )?;
+    writeln!(writer, "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO")?;
 
     // ---- Records ----
     for variant in variants {

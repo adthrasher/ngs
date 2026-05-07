@@ -63,9 +63,7 @@ const BASES: &[u8] = b"ACGT";
 
 /// Generate a random nucleotide sequence of `length` bases.
 fn random_sequence(length: usize, rng: &mut ThreadRng) -> Vec<u8> {
-    (0..length)
-        .map(|_| *BASES.choose(rng).unwrap())
-        .collect()
+    (0..length).map(|_| *BASES.choose(rng).unwrap()).collect()
 }
 
 /// Randomly pick an alternate SNV base that is different from `ref_base`.
@@ -237,10 +235,7 @@ pub fn variants_in_range<'a>(
     // Binary search for the right boundary (first variant with pos >= frag_end).
     let right = indices.partition_point(|&i| variants[i].pos < frag_end);
 
-    indices[left..right]
-        .iter()
-        .map(|&i| &variants[i])
-        .collect()
+    indices[left..right].iter().map(|&i| &variants[i]).collect()
 }
 
 #[cfg(test)]

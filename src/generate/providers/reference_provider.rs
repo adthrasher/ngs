@@ -26,9 +26,9 @@ use crate::generate::utils;
 use crate::generate::utils::NormalDistributionParams;
 use crate::generate::utils::PairedRead;
 use crate::generate::utils::SeqLen;
+use crate::generate::variants::variants_in_range;
 use crate::generate::variants::Variant;
 use crate::generate::variants::VariantType;
-use crate::generate::variants::variants_in_range;
 use crate::utils::formats;
 
 use super::simulate_errors;
@@ -475,10 +475,7 @@ impl SequenceProvider for ReferenceGenomeSequenceProvider {
                                     // Apply variants to produce a (possibly
                                     // length-modified) fragment.
                                     let modified_frag = self.apply_variants_to_fragment(
-                                        seq,
-                                        start,
-                                        frag_bytes,
-                                        &mut rng,
+                                        seq, start, frag_bytes, &mut rng,
                                     );
 
                                     // ---- Forward read ----
@@ -519,46 +516,41 @@ impl SequenceProvider for ReferenceGenomeSequenceProvider {
                                     // the modified fragment (last read_length bases).
                                     // If the fragment is short (net deletion), we
                                     // also top up from the 3′ end.
-                                    let rev_candidate: Vec<u8> =
-                                        if modified_frag.len() >= self.read_length {
-                                            let tail_start =
-                                                modified_frag.len() - self.read_length;
-                                            modified_frag[tail_start..].to_vec()
-                                        } else {
-                                            // Fragment shorter than read_length — top up
-                                            // as we did for forward.
-                                            let deficit = self.read_length - modified_frag.len();
-                                            let topup_start = frag_end;
-                                            let topup_end = topup_start + deficit;
-                                            if topup_end > len {
-                                                continue;
-                                            }
-                                            if let Ok(tu_start_pos) =
-                                                Position::try_from(topup_start)
-                                            {
-                                                if let Ok(tu_end_pos) =
-                                                    Position::try_from(topup_end)
+                                    let rev_candidate: Vec<u8> = if modified_frag.len()
+                                        >= self.read_length
+                                    {
+                                        let tail_start = modified_frag.len() - self.read_length;
+                                        modified_frag[tail_start..].to_vec()
+                                    } else {
+                                        // Fragment shorter than read_length — top up
+                                        // as we did for forward.
+                                        let deficit = self.read_length - modified_frag.len();
+                                        let topup_start = frag_end;
+                                        let topup_end = topup_start + deficit;
+                                        if topup_end > len {
+                                            continue;
+                                        }
+                                        if let Ok(tu_start_pos) = Position::try_from(topup_start) {
+                                            if let Ok(tu_end_pos) = Position::try_from(topup_end) {
+                                                if let Some(topup_seq) =
+                                                    chr.get(tu_start_pos..tu_end_pos)
                                                 {
-                                                    if let Some(topup_seq) =
-                                                        chr.get(tu_start_pos..tu_end_pos)
-                                                    {
-                                                        let mut rev = modified_frag.clone();
-                                                        rev.extend_from_slice(topup_seq.as_ref());
-                                                        // Take the last read_length bases.
-                                                        let tail_start = rev
-                                                            .len()
-                                                            .saturating_sub(self.read_length);
-                                                        rev[tail_start..].to_vec()
-                                                    } else {
-                                                        continue;
-                                                    }
+                                                    let mut rev = modified_frag.clone();
+                                                    rev.extend_from_slice(topup_seq.as_ref());
+                                                    // Take the last read_length bases.
+                                                    let tail_start =
+                                                        rev.len().saturating_sub(self.read_length);
+                                                    rev[tail_start..].to_vec()
                                                 } else {
                                                     continue;
                                                 }
                                             } else {
                                                 continue;
                                             }
-                                        };
+                                        } else {
+                                            continue;
+                                        }
+                                    };
 
                                     // Reverse-complement the rev candidate.
                                     match utils::reverse_compliment(&rev_candidate) {
